@@ -269,8 +269,9 @@
   } catch (e) { /* abaikan */ }
   var myLook = slots[slotI];
   function saveSlots() { try { localStorage.setItem('arena_slots', JSON.stringify(slots.map(lookStr))); localStorage.setItem('arena_slot', String(slotI)); } catch (e) { /* abaikan */ } }
+  var podCur = null;
   function lookOf(id) {
-    if (id === 'lobby') return (S.podium && S.podium.id !== S.id) ? lookOf(S.podium.id) : myLook;
+    if (id === 'lobby') { var pc = podCur !== null ? podCur : (S.podium ? S.podium.id : null); return (pc !== null && pc !== S.id) ? lookOf(pc) : myLook; }
     var ro = roster[id];
     if (!ro) return LOOKDEF;
     if (!ro._l) ro._l = ro.look ? parseLook(ro.look) : (ro.bot ? botLook(+id) : LOOKDEF);
@@ -1049,26 +1050,44 @@
   var podSave = null;
   function endPodium() {
     if (!S.podium) return;
-    S.podium = null; document.body.classList.remove('podium');
+    S.podium = null; document.body.classList.remove('podium'); var bk0 = $('podBlk'); if (bk0) bk0.classList.remove('on');
     if (podSave) { LOBBY.dist = podSave.d; LOBBY.ty = podSave.t; LOBBY.sh = podSave.s; podSave = null; }
   }
+  var podChars = [];
+  function podTrophy() { return '<img class="tro" src="' + TROPHY + '" alt="">'; }
   function onWin(m) {
     S.matchOver = true;
     if (m.id === S.id) { stats.wins++; saveStats(); addXP(300); checkAch(); }
-    $('wtitle').textContent = m.id === S.id ? 'Kamu menang' : esc(m.name) + ' menang';
-    $('wsub').textContent = 'Ronde baru dimulai sebentar lagi';
+    $('wtitle').innerHTML = (m.id === S.id ? 'Kamu menang' : esc(m.name) + ' menang') + podTrophy();
+    $('wsub').textContent = '';
+    var rs = rows(), top = rs.slice(0, 6);
+    if (!top.some(function (r) { return r.me; })) { var me = rs.filter(function (r) { return r.me; })[0]; if (me) top[5] = me; }
     var h = '';
-    rows().forEach(function (r, i) {
-      h += '<div class="r' + (r.me ? ' me' : '') + (i === 0 ? ' first' : '') + '"><span class="n"><b class="rk">' + (i + 1) + '</b>' + esc(r.name) + (r.bot ? ' · bot' : '') + '</span><span class="k">' + r.k + '</span><span class="k">' + r.d + '</span></div>';
-    });
+    for (var i = 0; i < 6; i++) {
+      var r = top[i];
+      if (!r) { h += '<div class="r"></div>'; continue; }
+      var rk = rs.indexOf(r) + 1;
+      h += '<div class="r' + (r.me ? ' me' : '') + '"><span class="rk">#' + rk + '</span><span class="n">' + esc(r.name) + '</span><span class="k">' + r.k + '</span><span class="d">' + r.d + '</span></div>';
+    }
     $('wtab').innerHTML = h;
     var wr = remotes[m.id], ww = m.id === S.id ? S.lo[0] : (wr && wr.w !== undefined ? wr.w : pick[0]);
-    S.podium = { id: m.id, w: WP[ww] && WP[ww].slot < 2 ? ww : pick[0] };
+    S.podium = { id: m.id, w: WP[ww] && WP[ww].slot < 2 ? ww : pick[0], list: [] };
+    for (var j = 0; j < 3 && j < rs.length; j++) {
+      var q = rs[j], rr = remotes[q.id], w2 = q.id === S.id ? S.lo[0] : (rr && rr.w !== undefined ? rr.w : pick[0]);
+      if (!(WP[w2] && WP[w2].slot < 2)) w2 = pick[0];
+      if (!podChars[j]) podChars[j] = { w: 0, fl: -999, sc: 0, sp: 0, col: [0.86, 0.5, 0.45] };
+      podChars[j].w = w2;
+      S.podium.list.push({ id: q.id, name: q.name, ch: podChars[j] });
+    }
+    var bk = $('podBlk');
+    if (bk) { bk.classList.add('on'); for (var b = 0; b < 3; b++) { var q2 = S.podium.list[b]; bk.children[b].innerHTML = '<b>#' + (b + 1) + '</b><span>' + (q2 ? esc(q2.name) : '') + '</span>'; } }
     podSave = { d: LOBBY.dist, t: LOBBY.ty, s: LOBBY.sh };
     LOBBY.dist = 3.1; LOBBY.ty = 1.0; LOBBY.sh = -1.92;
     document.body.classList.add('podium');
     show('win', true);
   }
+  if ($('wMenu')) $('wMenu').addEventListener('click', function () { if (window.Android && window.Android.back) window.Android.back(); else location.reload(); });
+  if ($('wAgain')) $('wAgain').addEventListener('click', function () { endPodium(); show('win', false); });
 
   // ================= efek =================
   function addSparks(p, col, n) {
@@ -1208,6 +1227,10 @@
       var lsh = 0.1 + (LOBBY.sh || 0); ex = LOBBY.x + fwx * dist + sdx * lsh; ey = LOBBY.dist ? tgy : 1.25; ez = LOBBY.z + fwz * dist + sdz * 0.1;
       tx = LOBBY.x + sdx * (LOBBY.sh || 0); ty = tgy; tz = LOBBY.z + sdz * (LOBBY.sh || 0);
       fov = aspect < 1.1 ? 1.2 : 0.85;
+      if (S.podium && S.podium.list && aspect >= 1.1) {
+        var pd = 4.0, psh = -1.74;
+        fov = 0.85; ex = LOBBY.x + fwx * pd + sdx * psh; ey = 1.41; ez = LOBBY.z + fwz * pd + sdz * psh; tx = LOBBY.x + sdx * psh; ty = 1.41; tz = LOBBY.z + sdz * psh;
+      }
     } else {
       var eyeY = S.y + (S.alive ? S.eyeH : 0.45), d = dirOf(S.yaw, S.pitch), sp = null;
       if (!S.alive) {
@@ -1237,6 +1260,21 @@
       for (var mi = 0; mi < mapParts.length; mi++) drawIdx(mapParts[mi]);
     }
     if (!S.playing || S.podium) {
+      if (S.podium && S.podium.list && aspect >= 1.1) {
+        var PX = [0, -1.43, 1.43], PY = [0.64, 0.30, 0], sd2 = LOBBY.yaw, bk = $('podBlk'), uu = H / 896;
+        for (var pi = 0; pi < 3; pi++) {
+          var cx = LOBBY.x + Math.cos(sd2) * PX[pi], cz = LOBBY.z - Math.sin(sd2) * PX[pi];
+          var wv = VP, ww4 = wv[3] * cx + wv[7] * PY[pi] + wv[11] * cz + wv[15];
+          var sx = ((wv[0] * cx + wv[4] * PY[pi] + wv[8] * cz + wv[12]) / ww4 * 0.5 + 0.5) * window.innerWidth;
+          var sy = (1 - ((wv[1] * cx + wv[5] * PY[pi] + wv[9] * cz + wv[13]) / ww4 * 0.5 + 0.5)) * window.innerHeight;
+          if (bk) { var bs = bk.children[pi].style, bw = 335 * window.innerHeight / 896; bs.left = (sx - bw / 2) + 'px'; bs.width = bw + 'px'; bs.top = sy + 'px'; }
+          var it = S.podium.list[pi]; if (!it) continue;
+          podCur = it.id;
+          drawPlayer('lobby', { x: cx, y: PY[pi] + (pi === 0 ? Math.abs(Math.sin(now * 0.0055)) * 0.06 : 0), z: cz, yaw: LOBBY.yaw + Math.sin(now * 0.0009 + pi) * 0.18, pitch: 0, mv: false }, it.ch, now);
+        }
+        podCur = null;
+        return;
+      }
       var hop = S.podium ? Math.abs(Math.sin(now * 0.0055)) * 0.1 : 0;
       var lp = { x: LOBBY.x, y: hop, z: LOBBY.z, yaw: LOBBY.yaw + (LOBBY.twist !== undefined ? LOBBY.twist : Math.sin(now * 0.0009) * 0.35), pitch: 0, mv: false };
       lobbyChar.w = LOBBY.w !== undefined ? LOBBY.w : pick[0];
