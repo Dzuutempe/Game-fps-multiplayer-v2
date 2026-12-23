@@ -194,7 +194,9 @@
       WM[k] = { parts: m.parts.map(function (p) { return uploadPart(decodePart(p), A3D.tex); }), muzzle: m.muzzle, top: m.top, size: m.size };
     });
     // peta
-    A3DMAP.chunks.forEach(function (c) { var d = decodePart(c); mapParts.push(uploadPart(d, A3DMAP.tex)); });
+    A3DMAP.chunks.forEach(function (c) { var d = decodePart(c); var part = uploadPart(d, A3DMAP.tex), lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9];
+      for (var i = 0; i < d.n * 3; i++) { lo[i % 3] = Math.min(lo[i % 3], d.pos[i]); hi[i % 3] = Math.max(hi[i % 3], d.pos[i]); }
+      part.lo = lo; part.hi = hi; mapParts.push(part); });
     setupChar();
   }
   function bindVB(vbo) {
@@ -211,6 +213,14 @@
     bindVB(g.vbo); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, g.ibo);
     gl.bindTexture(gl.TEXTURE_2D, g.tex || whiteTex);
     gl.drawElements(gl.TRIANGLES, g.n, gl.UNSIGNED_SHORT, 0);
+  }
+  // false jika kotak potongan peta seluruhnya di luar salah satu sisi pandangan
+  function inView(m, g) {
+    for (var a = 0; a < 3; a++) for (var s = -1; s <= 1; s += 2) {
+      var x = m[3] + s * m[a], y = m[7] + s * m[4 + a], z = m[11] + s * m[8 + a], w = m[15] + s * m[12 + a];
+      if (x * (x > 0 ? g.hi[0] : g.lo[0]) + y * (y > 0 ? g.hi[1] : g.lo[1]) + z * (z > 0 ? g.hi[2] : g.lo[2]) + w < 0) return false;
+    }
+    return true;
   }
   function drawDyn(arr) {
     if (!arr.length) return;
@@ -231,7 +241,7 @@
     if (c) gl.uniform4f(loc.sk, 0, 0, 0, 0);
   }
 
-  // ================= karakter berkerangka (skinning CPU) =================
+  // ================= karakter berkerangka (skinning GPU) =================
   var FACE = [], FACEB = [], FACEN = [];
   var SKIN = [0.95, 0.76, 0.6], SKIN2 = [0.95, 0.76, 0.6], SHIRT = [0.86, 0.86, 0.88], PANTS = [0.17, 0.27, 0.46], SHOE = [0.16, 0.16, 0.18];
   // ---- kustom karakter ----
@@ -481,42 +491,75 @@
     var b = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(ids), gl.STATIC_DRAW);
     return (IBC[key] = { b: b, n: ids.length });
   }
-  function skinChar(tint, ice, L) {
-    L = L || LOOKDEF; var lk = lookCols(L), LC = lk.c, CLSa = CH.cls, Ga = CH.g;
+  var skinProg = null, sloc = {}, skinBI, skinBW, curVP = new Float32Array(16), skinCache = new Map();
+  function setupSkin() {
+    function sh(type, src) {
+      var o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o);
+      if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o));
+      return o;
+    }
+    var vs = 'attribute vec3 aPos;attribute vec3 aNor;attribute vec2 aUV;attribute vec3 aCol;attribute float aMat;attribute vec4 aBI;attribute vec4 aBW;' +
+      'uniform mat4 uVP;uniform mat4 uModel;uniform vec3 uLight;uniform mat4 uB[' + NBONE + '];' +
+      'varying vec3 vCol;varying vec2 vUV;varying float vD;varying float vMat;varying float vSh;' +
+      'void main(){mat4 m=aBW.x*uB[int(aBI.x)]+aBW.y*uB[int(aBI.y)]+aBW.z*uB[int(aBI.z)]+aBW.w*uB[int(aBI.w)];' +
+      'vec3 p=(m*vec4(aPos,1.0)).xyz;gl_Position=uVP*(uModel*vec4(p,1.0));vD=gl_Position.w;vec3 n=(uModel*vec4((m*vec4(aNor,0.0)).xyz,0.0)).xyz;' +
+      'float l=length(n);vSh=l>0.5?(0.7+0.38*max(dot(n/l,uLight),0.0)):1.0;vCol=aCol;vUV=aUV;vMat=aMat;}';
+    skinProg = gl.createProgram();
+    gl.attachShader(skinProg, sh(gl.VERTEX_SHADER, vs));
+    gl.attachShader(skinProg, gl.getAttachedShaders(prog).filter(function (x) { return gl.getShaderParameter(x, gl.SHADER_TYPE) === gl.FRAGMENT_SHADER; })[0]);
+    ['pos:aPos', 'nor:aNor', 'uv:aUV', 'col:aCol', 'mat:aMat'].forEach(function (x) { var a = x.split(':'); gl.bindAttribLocation(skinProg, loc[a[0]], a[1]); });
+    gl.bindAttribLocation(skinProg, 5, 'aBI'); gl.bindAttribLocation(skinProg, 6, 'aBW');
+    gl.linkProgram(skinProg);
+    if (!gl.getProgramParameter(skinProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(skinProg));
+    ['uVP', 'uModel', 'uLight', 'uB[0]', 'uFog', 'uTex'].forEach(function (k) { sloc[k] = gl.getUniformLocation(skinProg, k); });
+    gl.useProgram(skinProg);
+    gl.uniform3f(sloc.uLight, 0.45, 0.82, 0.35); gl.uniform3f(sloc.uFog, FOG[0], FOG[1], FOG[2]); gl.uniform1i(sloc.uTex, 0);
+    gl.useProgram(prog);
+    // indeks & bobot tulang: cukup diunggah sekali (wajah menempel pada satu tulang)
+    var n = CH.n, nv = CH.nv, BI = new Uint8Array(nv * 4), BW = new Uint8Array(nv * 4), i;
+    BI.set(CH.BI.subarray(0, n * 4)); BW.set(CH.BW.subarray(0, n * 4));
+    for (i = 0; i < CH.nf; i++) { BI[(n + i) * 4] = FACEB[i]; BW[(n + i) * 4] = 255; }
+    skinBI = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, skinBI); gl.bufferData(gl.ARRAY_BUFFER, BI, gl.STATIC_DRAW);
+    skinBW = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, skinBW); gl.bufferData(gl.ARRAY_BUFFER, BW, gl.STATIC_DRAW);
+  }
+  // buffer verteks per tampilan (warna) dibuat sekali lalu dipakai ulang
+  function skinVBO(tint, ice, L) {
+    var key = tint.join() + '|' + ice + '|' + JSON.stringify(L), vbo = skinCache.get(key);
+    if (vbo) return vbo;
+    var lk = lookCols(L), LC = lk.c, c = CH, out = c.out, n = c.n, i, k;
     var iw = ice ? 0.62 : 0, ik = 1 - iw;
-    var c = CH, M = c.M, P = c.pos, N = c.nor, BI = c.BI, BW = c.BW, out = c.out, n = c.n, i, k;
     for (i = 0; i < n; i++) {
-      var x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2], nx = N[i * 3], ny = N[i * 3 + 1], nz = N[i * 3 + 2];
-      var px = 0, py = 0, pz = 0, qx = 0, qy = 0, qz = 0;
-      for (k = 0; k < 4; k++) {
-        var w = BW[i * 4 + k]; if (!w) continue; w /= 255;
-        var m = BI[i * 4 + k] * 16;
-        px += w * (M[m] * x + M[m + 4] * y + M[m + 8] * z + M[m + 12]);
-        py += w * (M[m + 1] * x + M[m + 5] * y + M[m + 9] * z + M[m + 13]);
-        pz += w * (M[m + 2] * x + M[m + 6] * y + M[m + 10] * z + M[m + 14]);
-        qx += w * (M[m] * nx + M[m + 4] * ny + M[m + 8] * nz);
-        qy += w * (M[m + 1] * nx + M[m + 5] * ny + M[m + 9] * nz);
-        qz += w * (M[m + 2] * nx + M[m + 6] * ny + M[m + 10] * nz);
-      }
-      var o = i * 12;
-      out[o] = px; out[o + 1] = py; out[o + 2] = pz; out[o + 3] = qx; out[o + 4] = qy; out[o + 5] = qz;
-      var cc = LC[CLSa[i]], gg = Ga[i];
-      out[o + 8] = Math.min(1, cc[0] * gg) * ik + 0.55 * iw; out[o + 9] = Math.min(1, cc[1] * gg) * ik + 0.85 * iw; out[o + 10] = Math.min(1, cc[2] * gg) * ik + 1 * iw;
+      var o = i * 12, cc = LC[c.cls[i]], gg = c.g[i];
+      for (k = 0; k < 3; k++) { out[o + k] = c.pos[i * 3 + k]; out[o + 3 + k] = c.nor[i * 3 + k]; }
+      out[o + 8] = Math.min(1, cc[0] * gg) * ik + 0.55 * iw; out[o + 9] = Math.min(1, cc[1] * gg) * ik + 0.85 * iw; out[o + 10] = Math.min(1, cc[2] * gg) * ik + iw;
     }
     for (i = 0; i < c.nf; i++) {
-      var fx0 = FACE[i * 4], fy0 = FACE[i * 4 + 1], fz0 = FACE[i * 4 + 2], fc = FACE[i * 4 + 3], o2 = (n + i) * 12, h = FACEB[i] * 16, fn = FACEN[i];
+      var o2 = (n + i) * 12, fc = FACE[i * 4 + 3], fn = FACEN[i];
       if (fc === SKIN) fc = LC[0]; else if (typeof fc === 'number') fc = lk.hat[fc - 100];
-      out[o2] = M[h] * fx0 + M[h + 4] * fy0 + M[h + 8] * fz0 + M[h + 12];
-      out[o2 + 1] = M[h + 1] * fx0 + M[h + 5] * fy0 + M[h + 9] * fz0 + M[h + 13];
-      out[o2 + 2] = M[h + 2] * fx0 + M[h + 6] * fy0 + M[h + 10] * fz0 + M[h + 14];
-      out[o2 + 3] = M[h] * fn[0] + M[h + 4] * fn[1] + M[h + 8] * fn[2]; out[o2 + 4] = M[h + 1] * fn[0] + M[h + 5] * fn[1] + M[h + 9] * fn[2]; out[o2 + 5] = M[h + 2] * fn[0] + M[h + 6] * fn[1] + M[h + 10] * fn[2];
+      for (k = 0; k < 3; k++) { out[o2 + k] = FACE[i * 4 + k]; out[o2 + 3 + k] = fn[k]; }
       out[o2 + 8] = fc[0] * ik + 0.55 * iw; out[o2 + 9] = fc[1] * ik + 0.85 * iw; out[o2 + 10] = fc[2] * ik + iw;
     }
-    gl.bindBuffer(gl.ARRAY_BUFFER, chBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, out, gl.DYNAMIC_DRAW);
-    bindVB(chBuf); var ib = ibFor(L.h, L.a); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib.b);
-    gl.bindTexture(gl.TEXTURE_2D, c.tex);
+    if (skinCache.size >= 40) { var old = skinCache.keys().next().value; gl.deleteBuffer(skinCache.get(old)); skinCache.delete(old); }
+    vbo = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vbo); gl.bufferData(gl.ARRAY_BUFFER, out, gl.STATIC_DRAW);
+    skinCache.set(key, vbo);
+    return vbo;
+  }
+  function skinChar(tint, ice, L) {
+    L = L || LOOKDEF;
+    if (!skinProg) setupSkin();
+    var vbo = skinVBO(tint, ice, L), ib = ibFor(L.h, L.a);
+    gl.useProgram(skinProg);
+    gl.uniformMatrix4fv(sloc.uVP, false, curVP);
+    gl.uniformMatrix4fv(sloc.uModel, false, mScratch);
+    gl.uniformMatrix4fv(sloc['uB[0]'], false, CH.M);
+    bindVB(vbo);
+    gl.enableVertexAttribArray(5); gl.bindBuffer(gl.ARRAY_BUFFER, skinBI); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, false, 0, 0);
+    gl.enableVertexAttribArray(6); gl.bindBuffer(gl.ARRAY_BUFFER, skinBW); gl.vertexAttribPointer(6, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib.b);
+    gl.bindTexture(gl.TEXTURE_2D, CH.tex);
     gl.drawElements(gl.TRIANGLES, ib.n, gl.UNSIGNED_SHORT, 0);
+    gl.disableVertexAttribArray(5); gl.disableVertexAttribArray(6);
+    gl.useProgram(prog);
   }
 
   // ================= state =================
@@ -1253,11 +1296,12 @@
     VP = mul(P, lookAt(ex, ey, ez, tx, ty, tz));
     gl.useProgram(prog);
     gl.uniform3f(loc.light, 0.45, 0.82, 0.35);
-    gl.uniformMatrix4fv(loc.vp, false, new Float32Array(VP));
+    curVP.set(VP);
+    gl.uniformMatrix4fv(loc.vp, false, curVP);
     setModel(IDENT);
     if (S.playing && !S.podium) {
       gl.bindBuffer(gl.ARRAY_BUFFER, groundBuf); bindVB(groundBuf); gl.bindTexture(gl.TEXTURE_2D, whiteTex); gl.drawArrays(gl.TRIANGLES, 0, groundCount);
-      for (var mi = 0; mi < mapParts.length; mi++) drawIdx(mapParts[mi]);
+      for (var mi = 0; mi < mapParts.length; mi++) if (inView(VP, mapParts[mi])) drawIdx(mapParts[mi]);
     }
     if (!S.playing || S.podium) {
       if (S.podium && S.podium.list && aspect >= 1.1) {
